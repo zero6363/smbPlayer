@@ -17,6 +17,14 @@ object Changelog {
 
     val releases: List<ChangelogEntry> = listOf(
         ChangelogEntry(
+            version = "1.48",
+            date = "2026-11-30",
+            lines = listOf(
+                "优化长按倍速松手后的音频切换：缓冲冲刷从「重载音频输出」（销毁重建 AudioTrack、约几百毫秒静音）改为轻量「暂停/恢复」触发 ao_reset（AudioTrack pause + flush、不重建），旧倍速音频即刻丢弃、无长时间静音",
+                "暂停状态下跳过冲刷，避免把用户手动暂停的播放状态带活",
+            ),
+        ),
+        ChangelogEntry(
             version = "1.47",
             date = "2026-11-28",
             lines = listOf(

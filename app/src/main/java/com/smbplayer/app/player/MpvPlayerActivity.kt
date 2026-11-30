@@ -1448,9 +1448,10 @@ class MpvPlayerActivity : AppCompatActivity() {
         val boost = SettingsRepository.playbackSpeed
         m.setPropertyDouble("speed", boost.toDouble())
         // mpv 改 speed 只更新 scaletempo2 的节奏，不会清空 AudioTrack 里已缓存的旧倍速音频；
-        // 不清空的话松手后会先把旧 5x 音频播完才回到 1.5x（video-sync=audio 画面也跟着快）。
-        // 重载音频输出丢弃残留旧倍速音频，让新倍速立即生效。
-        reloadAudioOutput()
+        // 不清空的话松手后会先把旧倍速音频播完才回到新倍速（video-sync=audio 画面也跟着旧速）。
+        // 用「暂停/恢复」触发 ao_reset（AudioTrack.pause+flush）轻量冲刷，而不是 ao-reload
+        // （销毁重建 AudioTrack，要几百毫秒静音）。
+        flushAudioBuffer()
         binding.tvSpeedHint.text = "${boost}x"
         binding.tvSpeedHint.visibility = android.view.View.VISIBLE
     }
@@ -1459,12 +1460,23 @@ class MpvPlayerActivity : AppCompatActivity() {
         isLongPressBoost = false
         binding.tvSpeedHint.visibility = android.view.View.GONE
         mpv?.setPropertyDouble("speed", normalSpeed.toDouble())
-        reloadAudioOutput()
+        flushAudioBuffer()
     }
 
-    /** 重载音频输出，丢弃已缓存的旧倍速音频，避免倍速切换后残留几秒旧速度 */
-    private fun reloadAudioOutput() {
-        runCatching { mpv?.command(arrayOf("ao-reload")) }
+    /**
+     * 轻量冲刷音频缓冲：暂停再恢复会让 mpv 走 ao_reset（AudioTrack.pause + flush，
+     * 保留 AudioTrack 对象、不重建），把旧倍速的缓存音频丢掉，新倍速立即生效。
+     * 比 ao-reload（uninit + init 重建 AudioTrack）快得多，几乎没有静音/卡顿。
+     */
+    private fun flushAudioBuffer() {
+        val m = mpv ?: return
+        // 暂停态没有在播的旧倍速音频，无需冲刷；且避免把用户手动暂停的状态带活。
+        val playing = runCatching { m.getPropertyBoolean("pause") }.getOrNull() == false
+        if (!playing) return
+        runCatching {
+            m.command(arrayOf("set", "pause", "yes"))
+            m.command(arrayOf("set", "pause", "no"))
+        }
     }
 
     private fun updateSpeedButton() {
