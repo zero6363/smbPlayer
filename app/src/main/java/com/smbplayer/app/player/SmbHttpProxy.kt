@@ -1,8 +1,9 @@
 package com.smbplayer.app.player
 
-import android.util.Log
 import com.smbplayer.app.smb.SmbReadHandle
 import com.smbplayer.app.smb.SmbSession
+import com.smbplayer.app.util.logError
+import com.smbplayer.app.util.logInfo
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
@@ -50,13 +51,13 @@ class SmbHttpProxy private constructor() {
 
     fun start() {
         executor.execute {
-            Log.i(TAG, "SMB HTTP proxy started on 127.0.0.1:$port")
+            logInfo("SMB HTTP proxy started on 127.0.0.1:$port")
             while (running.get()) {
                 try {
                     val client = serverSocket.accept()
                     executor.execute { serve(client) }
                 } catch (e: IOException) {
-                    if (running.get()) Log.w(TAG, "accept failed: ${e.message}")
+                    if (running.get()) logInfo("accept failed: ${e.message}")
                     break
                 }
             }
@@ -77,7 +78,7 @@ class SmbHttpProxy private constructor() {
         val token = UUID.randomUUID().toString().replace("-", "").take(12)
         sources[token] = source
         handlePools[token] = ConcurrentLinkedQueue<SmbReadHandle>().apply { add(handle) }
-        Log.i(TAG, "register $token -> smb://$share/$path (${source.length} bytes)")
+        logInfo("register $token -> smb://$share/$path (${source.length} bytes)")
         return token
     }
 
@@ -161,7 +162,7 @@ class SmbHttpProxy private constructor() {
             }
 
             val length = end - start + 1
-            android.util.Log.i(TAG, "serve $token Range=$rangeHeader -> bytes $start-$end/$total (len=$length)")
+            logInfo("serve $token Range=$rangeHeader -> bytes $start-$end/$total (len=$length)")
             val out = client.getOutputStream()
             val status = if (partial) 206 else 200
             val header = StringBuilder()
@@ -180,30 +181,55 @@ class SmbHttpProxy private constructor() {
                 sendError(client, 404, "Not Found")
                 return
             }
-            val handle = pool.poll() ?: SmbReadHandle(source.session, source.share, source.path).also {
+            var handle = pool.poll() ?: SmbReadHandle(source.session, source.share, source.path).also {
                 it.openAt(0L)
             }
+            var handleHealthy = true
             try {
-                handle.reposition(start)
                 val buffer = ByteArray(64 * 1024)
                 var remaining = length
                 var written = 0L
+                var retries = 0
+                handle.reposition(start)
                 while (remaining > 0) {
                     val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                    val n = handle.read(buffer, 0, toRead)
-                    if (n <= 0) break
-                    out.write(buffer, 0, n)
-                    remaining -= n
-                    written += n
+                    var chunk = 0
+                    var needRead = true
+                    while (needRead) {
+                        try {
+                            chunk = handle.read(buffer, 0, toRead)
+                            if (chunk > 0) {
+                                needRead = false // 正常读到数据
+                            } else {
+                                // 读到 0 但声称还有剩余：按断流处理，走下面的重连分支
+                                throw IOException("SMB 提前返回 EOF，剩余 $remaining 字节")
+                            }
+                        } catch (e: Exception) {
+                            if (!SmbSession.isConnectionError(e) || retries >= MAX_READ_RETRIES) throw e
+                            retries++
+                            logInfo("SMB 读流中断于 ${start + written}/$total，重连 #$retries：${e.message}")
+                            // 关键：作废底层连接并从断点重开句柄，而不是把半截 HTTP 响应
+                            // 直接关掉。否则 mpv 收到不完整流 → EOF → keep-open 暂停且无法恢复。
+                            handleHealthy = false
+                            source.session.invalidate()
+                            handle = SmbReadHandle(source.session, source.share, source.path)
+                            handle.openAt(start + written)
+                            handleHealthy = true
+                        }
+                    }
+                    out.write(buffer, 0, chunk)
+                    remaining -= chunk
+                    written += chunk
                 }
                 out.flush()
-                android.util.Log.i(TAG, "served $token: wrote $written of $length bytes, short=${remaining > 0}")
+                logInfo("served $token: wrote $written of $length bytes, short=${remaining > 0}, retries=$retries")
             } finally {
-                // 句柄保持打开归还池，下次 Range 请求 reposition 复用，不重开文件。
-                pool.offer(handle)
+                // 失效句柄绝不能归还池：下次 Range 请求拿到坏连接会立刻再次失败，
+                // 表现就是 mpv 停在暂停态、按播放无反应。
+                if (handleHealthy) pool.offer(handle) else runCatching { handle.close() }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "serve failed: ${e.javaClass.simpleName}: ${e.message}")
+            logError("serve failed: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
             runCatching { client.close() }
         }
@@ -222,7 +248,8 @@ class SmbHttpProxy private constructor() {
     }
 
     companion object {
-        private const val TAG = "SmbHttpProxy"
+        /** 单条 HTTP Range 流允许的 SMB 重连次数上限，防止坏网络下无限重试 */
+        private const val MAX_READ_RETRIES = 3
         private var threadSeq = 0
 
         fun create(): SmbHttpProxy = SmbHttpProxy()

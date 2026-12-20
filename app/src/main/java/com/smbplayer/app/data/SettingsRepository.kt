@@ -42,6 +42,13 @@ object SettingsRepository {
     private const val KEY_SUB_ITALIC = "subtitle_italic"
     private const val KEY_SUB_IGNORE_ASS = "subtitle_ignore_ass"
     private const val KEY_HWDEC = "hwdec_mode"
+    private const val KEY_REPEAT_MODE = "repeat_mode"
+
+    /** 列表循环模式：0=单曲 1=顺序 2=随机 3=播完停止 */
+    const val REPEAT_MODE_ONE = 0
+    const val REPEAT_MODE_ORDER = 1
+    const val REPEAT_MODE_SHUFFLE = 2
+    const val REPEAT_MODE_NONE = 3
 
     /** 首页播放记录：默认显示、默认最多 12 条 */
     const val DEFAULT_HISTORY_COUNT = 12
@@ -222,6 +229,19 @@ object SettingsRepository {
         get() = store().getString(KEY_HWDEC, "no") ?: "no"
         set(value) {
             store().edit().putString(KEY_HWDEC, value).apply()
+        }
+
+    /**
+     * 视频列表循环模式：0=单曲 1=顺序 2=随机 3=播完停止。
+     * 默认顺序（[REPEAT_MODE_ORDER]）；用户在播放设置里切换后持久化，下次进入播放页继续沿用。
+     */
+    var repeatMode: Int
+        get() = store().getInt(KEY_REPEAT_MODE, REPEAT_MODE_ORDER)
+            .coerceIn(REPEAT_MODE_ONE, REPEAT_MODE_NONE)
+        set(value) {
+            store().edit()
+                .putInt(KEY_REPEAT_MODE, value.coerceIn(REPEAT_MODE_ONE, REPEAT_MODE_NONE))
+                .apply()
         }
 
     /**

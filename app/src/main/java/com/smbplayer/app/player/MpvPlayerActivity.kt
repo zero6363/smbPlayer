@@ -47,6 +47,7 @@ import com.smbplayer.app.smb.SmbGateway
 import com.smbplayer.app.smb.SmbSession
 import com.smbplayer.app.ui.BrowseActivity
 import com.smbplayer.app.util.joinPath
+import com.smbplayer.app.util.logError
 import com.smbplayer.app.util.sanitizeFileName
 import dev.jdtech.mpv.MPVLib
 import java.io.ByteArrayOutputStream
@@ -111,6 +112,8 @@ class MpvPlayerActivity : AppCompatActivity() {
     private var loadFileAtMs = 0L
     /** 自然播完后的自动下一集节流，避免短片 eof 连锁触发多次 */
     private var lastEndFileMs = 0L
+    /** 流错误自动重建连接的节流：坏网络下不会无限重载 */
+    private var lastErrorRecoveryMs = 0L
 
     /**
      * Activity 销毁标志：onDestroy 开头即置位。mpv destroy 时会从内部线程回调
@@ -317,6 +320,7 @@ class MpvPlayerActivity : AppCompatActivity() {
         session = SmbGateway.session(server)
         currentIndex = startIndex.coerceAtLeast(0)
 
+        repeatMode = SettingsRepository.repeatMode
         normalSpeed = SettingsRepository.normalSpeed
         zoneVolumeBrightnessEnabled = SettingsRepository.zoneVolumeBrightness
         frameStepEnabled = SettingsRepository.frameStepEnabled
@@ -951,6 +955,10 @@ class MpvPlayerActivity : AppCompatActivity() {
             instance.setOptionString("osd-level", "1") // 只允许字幕 OSD，不显示 mpv 原生状态文字
             SubtitleStyle.applyOptions(instance, this)
             instance.init()
+            // keep-open=yes 时自然播完不会卸载文件、不会发 END_FILE，只会暂停并把 eof-reached 置 true，
+            // 必须观察这个属性才能感知“播完了”，否则顺序/随机永远不会自动播下一集
+            instance.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+            applyRepeatMode(repeatMode)
             SubtitleStyle.apply(instance, this, reload = false)
             addMpvObserver(instance)
             proxy = SmbHttpProxy.create().also { it.start() }
@@ -969,7 +977,12 @@ class MpvPlayerActivity : AppCompatActivity() {
         instance.addObserver(object : MPVLib.EventObserver {
             override fun eventProperty(property: String) {}
             override fun eventProperty(property: String, value: Long) {}
-            override fun eventProperty(property: String, value: Boolean) {}
+            override fun eventProperty(property: String, value: Boolean) {
+                // 自然播完信号：keep-open=yes 下 mpv 停在最后一帧并置 eof-reached=true
+                if (property == "eof-reached" && value) {
+                    handler.post { handlePlaybackEnd() }
+                }
+            }
             override fun eventProperty(property: String, value: Double) {}
             override fun eventProperty(property: String, value: String) {}
             override fun event(event: Int) {
@@ -995,6 +1008,10 @@ class MpvPlayerActivity : AppCompatActivity() {
                                 "sid",
                                 if (SettingsRepository.autoLoadSubtitles) "1" else "no"
                             )
+                            // loop-file 是按文件生效的属性，loadfile 会被重置；每次新文件加载完成都按当前模式重设，
+                            // 保证单曲模式切集后仍由 mpv 自身无缝循环
+                            instance.setPropertyString("loop-file", if (repeatMode == 0) "inf" else "no")
+                            instance.setPropertyString("loop-playlist", "no")
                         }
                         // 新文件真正加载完成后再切换进度归属，避免加载期间把旧 time-pos 存到新路径
                         if (pendingPlaybackPath.isNotEmpty()) {
@@ -1008,53 +1025,75 @@ class MpvPlayerActivity : AppCompatActivity() {
                     return
                 }
                 if (event != MPVLib.MpvEvent.MPV_EVENT_END_FILE) return
-                // loadfile replace 切集时旧文件也会发 END_FILE，必须忽略，
-                // 否则点播放列表选一集会连锁跳到后面的集。
-                // 删除/移动前的主动 stop 同理：不能在这里自动跳到下一集，
-                // 否则会先短暂播放别的视频，等删除完成后再跳一次。
-                if (suppressEndFile || remoteOpInProgress) return
-                val now = System.currentTimeMillis()
-                if (now - lastEndFileMs < 1500L) return // 短片 eof 连锁节流
-                lastEndFileMs = now
-                // 按循环模式决定是否自动播下一个：
-                // 0 单曲（mpv loop-file=inf 兜底重播）/ 1 顺序 / 2 随机 / 3 播完停止
-                when (repeatMode) {
-                    1 -> if (videoNames.size > 1 && currentIndex < videoNames.lastIndex) {
-                        runOnUiThread {
-                            if (destroyed) return@runOnUiThread
-                            saveCurrentProgress()
-                            currentIndex++
-                            // 自然播完自动连播：不受 keep-open 在 EOF 的临时 pause 影响
-                            loadCurrent(startPaused = false)
-                        }
-                    } else {
-                        runOnUiThread { if (!destroyed) saveCurrentProgress() }
-                    }
-                    2 -> if (videoNames.size > 1) {
-                        val candidates = videoNames.indices.filter { it != currentIndex }
-                        if (candidates.isNotEmpty()) {
-                            runOnUiThread {
-                                if (destroyed) return@runOnUiThread
-                                saveCurrentProgress()
-                                currentIndex = candidates.random()
-                                loadCurrent(startPaused = false)
-                            }
-                        } else {
-                            runOnUiThread { if (!destroyed) saveCurrentProgress() }
-                        }
-                    }
-                    0 -> if (videoNames.size == 1 || currentIndex in videoNames.indices) {
-                        runOnUiThread {
-                            if (destroyed) return@runOnUiThread
-                            saveCurrentProgress()
-                            loadCurrent(startPaused = false)
-                        }
-                    }
-                    3 -> runOnUiThread { if (!destroyed) saveCurrentProgress() }
-                    else -> Unit
-                }
+                // 真正卸载文件（出错、stop 等）时仍会发 END_FILE；与 eof-reached 走同一入口，
+                // 由 handlePlaybackEnd 内的节流避免两种信号重复触发
+                handler.post { handlePlaybackEnd() }
             }
         })
+    }
+
+    /**
+     * 统一的「当前集播放结束」处理入口（主线程）。
+     * 两个触发源：
+     * - eof-reached 属性变为 true：keep-open=yes 下自然播完的唯一信号（不会发 END_FILE）；
+     * - MPV_EVENT_END_FILE：文件被卸载（出错/外部 stop 等）。
+     */
+    private fun handlePlaybackEnd() {
+        if (destroyed) return
+        // loadfile replace 切集时旧文件也会发 END_FILE / eof-reached，必须忽略，
+        // 否则点播放列表选一集会连锁跳到后面的集。
+        // 删除/移动前的主动 stop 同理：不能在这里自动跳到下一集，
+        // 否则会先短暂播放别的视频，等删除完成后再跳一次。
+        if (suppressEndFile || remoteOpInProgress) return
+        val now = System.currentTimeMillis()
+        if (now - lastEndFileMs < 1500L) return // 短片 eof 连锁节流
+        lastEndFileMs = now
+        // 区分「自然播完」和「SMB 流中断导致的提前 EOF」：
+        // keep-open=yes 下两者都表现为 eof-reached=true，但后者 time-pos 远小于 duration。
+        // 若当成自然播完，就会停在当前文件末尾——按播放没反应，只能手动关视频重开。
+        val m = mpv
+        val pos = runCatching { m?.getPropertyDouble("time-pos") }.getOrNull() ?: 0.0
+        val dur = runCatching { m?.getPropertyDouble("duration") }.getOrNull() ?: 0.0
+        if (dur > 0.0 && pos < dur - 2.0) {
+            logError("播放中断（疑似 SMB 流断开）：time-pos=${pos}s / duration=${dur}s")
+            if (now - lastErrorRecoveryMs >= 30_000L) {
+                lastErrorRecoveryMs = now
+                saveCurrentProgress()
+                // 重建 SMB 连接并从断点续播，等价于用户手动关视频重开，但无感
+                loadCurrent(startPaused = false)
+            } else {
+                PlayerToast.show(this, "播放中断，请检查网络后重试")
+            }
+            return
+        }
+        // 按循环模式决定是否自动播下一个：
+        // 0 单曲（mpv loop-file=inf 兜底重播）/ 1 顺序 / 2 随机 / 3 播完停止
+        when (repeatMode) {
+            1 -> if (videoNames.size > 1 && currentIndex < videoNames.lastIndex) {
+                saveCurrentProgress()
+                currentIndex++
+                // 自然播完自动连播：不受 keep-open 在 EOF 的临时 pause 影响
+                loadCurrent(startPaused = false)
+            } else {
+                saveCurrentProgress()
+            }
+            2 -> if (videoNames.size > 1) {
+                val candidates = videoNames.indices.filter { it != currentIndex }
+                if (candidates.isNotEmpty()) {
+                    saveCurrentProgress()
+                    currentIndex = candidates.random()
+                    loadCurrent(startPaused = false)
+                } else {
+                    saveCurrentProgress()
+                }
+            }
+            0 -> if (videoNames.size == 1 || currentIndex in videoNames.indices) {
+                saveCurrentProgress()
+                loadCurrent(startPaused = false)
+            }
+            3 -> saveCurrentProgress()
+            else -> Unit
+        }
     }
 
     /** 当前 mpv 是否处于暂停；用于切集时把播放/暂停状态带到下一个视频 */
@@ -1311,7 +1350,10 @@ class MpvPlayerActivity : AppCompatActivity() {
                     updateSpeedButton()
                 },
                 getSpeed = { normalSpeed },
-                onRepeatModeChanged = { applyRepeatMode(it) },
+                onRepeatModeChanged = {
+                    applyRepeatMode(it)
+                    SettingsRepository.repeatMode = it
+                },
                 onPanModeChanged = { enabled ->
                     panZoomEnabled = enabled
                     if (!enabled) resetPanZoom()

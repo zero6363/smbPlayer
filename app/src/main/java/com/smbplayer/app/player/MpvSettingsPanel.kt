@@ -51,7 +51,7 @@ class MpvSettingsPanel(
     private var mirror = false
     private var hwdecMode = "no"
     private var backgroundPlay = false
-    private var repeatMode = 1 // 0=单曲 1=顺序 2=随机 3=播完停止（不自动下一个）
+    private var repeatMode = SettingsRepository.repeatMode // 0=单曲 1=顺序 2=随机 3=播完停止（不自动下一个）
     private var aspectMode = 0 // 0=自动 1=1:1 2=16:9 3=4:3 4=裁剪 5=禁用缩放
     private var panMode = false // 缩放平移开关
     private var frameStep = false // 帧步进：在导出帧左侧显示逐帧按钮

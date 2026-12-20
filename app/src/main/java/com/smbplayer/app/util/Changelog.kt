@@ -17,6 +17,15 @@ object Changelog {
 
     val releases: List<ChangelogEntry> = listOf(
         ChangelogEntry(
+            version = "1.49",
+            date = "2026-12-20",
+            lines = listOf(
+                "修复播放一段时间后暂停且无法继续播放：SMB 连接中途断开时不再把半截 HTTP 流丢给 mpv，而是自动作废连接、从断点重开句柄续读（最多 3 次），失效句柄不再放回池复用",
+                "播放被流中断提前结束时自动重建连接并从断点续播（30 秒节流防无限重载），不再停在原地只能关视频重开；断流原因写入应用内日志页便于排查",
+                "循环模式（单曲/顺序/随机/播完停止）现在会持久化，下次进入播放页沿用上次选择；修复 keep-open 下自然播完不自动连播下一集的问题",
+            ),
+        ),
+        ChangelogEntry(
             version = "1.48",
             date = "2026-11-30",
             lines = listOf(
